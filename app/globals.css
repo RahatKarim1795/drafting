@@ -1,0 +1,84 @@
+@import "tailwindcss";
+
+@theme {
+  --color-paper: #eef2ec;
+  --color-card: #ffffff;
+  --color-ink: #0f2a1b;
+  --color-muted: #566a5d;
+  --color-line: #d0d9d1;
+  --color-pitch: #1c7343;
+  --color-pitch-deep: #125331;
+  --color-alarm: #d42a3c;
+  --font-sans: var(--font-archivo), ui-sans-serif, system-ui, sans-serif;
+}
+
+html {
+  background: var(--color-paper);
+  color: var(--color-ink);
+  -webkit-text-size-adjust: 100%;
+}
+
+body {
+  font-family: var(--font-sans);
+  font-feature-settings: "ss01";
+}
+
+/* Archivo's width axis does the heavy lifting: condensed for names and numbers, wide for the clock. */
+.cond {
+  font-stretch: 72%;
+}
+.semi-cond {
+  font-stretch: 86%;
+}
+.wide {
+  font-stretch: 112%;
+}
+
+:focus-visible {
+  outline: 2px solid var(--color-pitch);
+  outline-offset: 2px;
+}
+
+input[type="number"]::-webkit-inner-spin-button,
+input[type="number"]::-webkit-outer-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+input[type="number"] {
+  -moz-appearance: textfield;
+  appearance: textfield;
+}
+
+/* The one moving thing: the clock in its final seconds. */
+@keyframes final-seconds {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.55;
+  }
+}
+.final-seconds {
+  animation: final-seconds 1s steps(2, jump-none) infinite;
+}
+
+/* Feedback when your own bid lands. */
+@keyframes landed {
+  from {
+    box-shadow: 0 0 0 6px color-mix(in srgb, var(--landed, #1c7343) 45%, transparent);
+  }
+  to {
+    box-shadow: 0 0 0 0 transparent;
+  }
+}
+.landed {
+  animation: landed 700ms ease-out;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .final-seconds,
+  .landed {
+    animation: none;
+  }
+}
