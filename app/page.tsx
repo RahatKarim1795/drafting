@@ -19,8 +19,7 @@ export default function Home() {
   const [credits, setCredits] = useState("100");
   const [minBid, setMinBid] = useState("1");
   const [increment, setIncrement] = useState("1");
-  const [minutes, setMinutes] = useState("5");
-  const [snipe, setSnipe] = useState("10");
+  const [seconds, setSeconds] = useState("15");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const recent = useRecentDrafts();
@@ -39,6 +38,15 @@ export default function Home() {
       ? `${playerList.length} players across ${capList.length} teams: ${extra} team${extra === 1 ? "" : "s"} of ${base + 1}, ${capList.length - extra} of ${base}.`
       : `${playerList.length} players across ${capList.length} teams: ${base} each.`;
   }
+  const seen = new Set<string>();
+  const dupes = new Set<string>();
+  for (const p of playerList) {
+    const k = p.name.toLowerCase();
+    if (seen.has(k)) dupes.add(p.name);
+    seen.add(k);
+  }
+  const bidSec = Math.min(120, Math.max(5, Math.floor(Number(seconds)) || 15));
+  const minMinutes = Math.ceil((playerList.length * (bidSec + 4)) / 60);
 
   async function create(e: React.FormEvent) {
     e.preventDefault();
@@ -56,8 +64,7 @@ export default function Home() {
             credits: Number(credits),
             minBid: Number(minBid),
             increment: Number(increment),
-            durationSec: Math.round(Number(minutes) * 60),
-            antiSnipeSec: Number(snipe),
+            bidSeconds: bidSec,
           },
         }),
       });
@@ -78,8 +85,8 @@ export default function Home() {
     <main className="flex-1 mx-auto w-full max-w-5xl px-4 py-10 sm:py-14">
       <h1 className="cond text-5xl sm:text-7xl font-extrabold leading-[0.95] max-w-[14ch]">Bid for your team.</h1>
       <p className="mt-4 text-lg text-muted max-w-[60ch] leading-relaxed">
-        Captains get the same pot of credits and bid on any player while the clock runs. When it hits zero, every
-        player goes to their top bidder.
+        Captains get the same pot of credits. Players come up one at a time, and each bid restarts a short clock.
+        When it runs out, the top bidder gets the player.
       </p>
 
       <form onSubmit={create} className="mt-10 grid gap-8 lg:grid-cols-[1fr_340px]">
@@ -117,7 +124,14 @@ export default function Home() {
               className={`${field} py-2 mt-1.5 leading-relaxed`}
             />
           </label>
-          <p className="sm:col-span-2 text-muted min-h-6">{shape || "Captains aren’t in the player list unless you add them there too."}</p>
+          <div className="sm:col-span-2 min-h-6">
+            <p className="text-muted">{shape || "Captains aren’t in the player list unless you add them there too."}</p>
+            {dupes.size > 0 && (
+              <p className="text-alarm mt-1">
+                Listed twice: {[...dupes].join(", ")}. Add a note after a comma to tell them apart.
+              </p>
+            )}
+          </div>
         </div>
 
         <div className="rounded-md border border-line bg-card p-5 h-fit">
@@ -135,21 +149,16 @@ export default function Home() {
               <span className="font-medium">Raise by at least</span>
               <input type="number" min={1} value={increment} onChange={(e) => setIncrement(e.target.value)} className={`${num} mt-1`} />
             </label>
-            <label className="block">
-              <span className="font-medium">Round length</span>
-              <span className="block text-sm text-muted">Minutes</span>
-              <input type="number" min={0.25} step={0.25} value={minutes} onChange={(e) => setMinutes(e.target.value)} className={`${num} mt-1`} />
-            </label>
-            <label className="block">
-              <span className="font-medium">Late-bid reset</span>
-              <span className="block text-sm text-muted">Seconds, 0 for off</span>
-              <input type="number" min={0} value={snipe} onChange={(e) => setSnipe(e.target.value)} className={`${num} mt-1`} />
+            <label className="block col-span-2">
+              <span className="font-medium">Clock per player</span>
+              <span className="block text-sm text-muted">Seconds. Every bid resets it.</span>
+              <input type="number" min={5} max={120} value={seconds} onChange={(e) => setSeconds(e.target.value)} className={`${num} mt-1`} />
             </label>
           </div>
           <p className="mt-4 text-sm text-muted leading-relaxed">
-            {Number(snipe) > 0
-              ? `A bid in the last ${Number(snipe)} seconds resets the clock to ${Number(snipe)} seconds, so nobody wins by sniping.`
-              : "Late bids don’t change the clock."}
+            Captains always keep the opening bid for each empty spot on their team, so nobody can spend everything on one
+            player.
+            {playerList.length > 0 && ` With ${playerList.length} players, expect at least ${minMinutes} minutes.`}
           </p>
           <button
             type="submit"

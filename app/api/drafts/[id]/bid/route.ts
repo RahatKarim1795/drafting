@@ -9,13 +9,14 @@ export async function POST(req: Request, ctx: RouteContext<"/api/drafts/[id]/bid
     const body = await readBody<{ playerId?: string; amount?: number }>(req);
 
     let meId = "";
-    const draft = await mutateDraft(id, (d) => {
+    const { draft, ver } = await mutateDraft(id, (d) => {
       const me = d.captains.find((c) => c.token === token);
       if (!token || !me) throw new DraftError("This captain link isn't valid.", 403);
       meId = me.id;
-      return placeBid(settle(d, Date.now()), me.id, String(body.playerId ?? ""), body.amount, Date.now());
+      const now = Date.now();
+      return placeBid(settle(d, now), me.id, String(body.playerId ?? ""), body.amount, now);
     });
 
-    return json(toView(draft, Date.now(), { meId }));
+    return json(toView(draft, Date.now(), ver, { meId }));
   });
 }

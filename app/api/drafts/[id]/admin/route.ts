@@ -8,11 +8,12 @@ export async function POST(req: Request, ctx: RouteContext<"/api/drafts/[id]/adm
     const key = req.headers.get("x-admin-key") ?? "";
     const action = await readBody<AdminAction>(req);
 
-    const draft = await mutateDraft(id, (d) => {
+    const { draft, ver } = await mutateDraft(id, (d) => {
       if (!key || key !== d.adminKey) throw new DraftError("This admin link isn't valid.", 403);
-      return adminAct(settle(d, Date.now()), action, Date.now());
+      const now = Date.now();
+      return adminAct(settle(d, now), action, now);
     });
 
-    return json(toView(draft, Date.now(), { isAdmin: true }));
+    return json(toView(draft, Date.now(), ver, { isAdmin: true }));
   });
 }

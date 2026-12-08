@@ -1,8 +1,9 @@
 "use client";
 
 import Link from "next/link";
-import { useMemo, useState, type ReactNode } from "react";
-import type { DraftView, Player, PublicCaptain } from "@/lib/types";
+import type { ReactNode } from "react";
+import { budget, poolOf } from "@/lib/engine";
+import type { DraftView, Lot, Player, PublicCaptain } from "@/lib/types";
 
 /* --------------------------------------------------------------- helpers */
 
@@ -17,90 +18,232 @@ export function textOn(hex: string) {
 
 export const tint = (hex: string, pct: number) => `color-mix(in srgb, ${hex} ${pct}%, white)`;
 
-export function fmtClock(ms: number) {
-  const total = Math.max(0, Math.ceil(ms / 1000));
-  const h = Math.floor(total / 3600);
-  const m = Math.floor((total % 3600) / 60);
-  const s = total % 60;
-  const mm = h ? String(m).padStart(2, "0") : String(m);
-  return `${h ? `${h}:` : ""}${mm}:${String(s).padStart(2, "0")}`;
-}
-
 export function rosterLabel(view: DraftView) {
   const { base, extra } = view.roster;
   return extra ? `${base}–${base + 1}` : `${base}`;
 }
 
-export type TeamLine = { player: Player; price: number; state: "won" | "leading" | "placed" };
-export type TeamStat = { captain: PublicCaptain; lines: TeamLine[]; committed: number; free: number; count: number };
+export type TeamLine = { player: Player; price: number; placed: boolean };
+export type TeamStat = { captain: PublicCaptain; lines: TeamLine[] } & ReturnType<typeof budget>;
 
 export function teamStats(view: DraftView): Record<string, TeamStat> {
   const out: Record<string, TeamStat> = {};
-  for (const c of view.captains) out[c.id] = { captain: c, lines: [], committed: 0, free: view.settings.credits, count: 0 };
+  for (const c of view.captains) out[c.id] = { captain: c, lines: [], ...budget(view, c.id) };
   const byId = new Map(view.players.map((p) => [p.id, p]));
   for (const [pid, s] of Object.entries(view.sold)) {
-    const t = out[s.captainId];
     const p = byId.get(pid);
-    if (!t || !p) continue;
-    t.lines.push({ player: p, price: s.price, state: s.via === "bid" ? "won" : "placed" });
+    if (p && out[s.captainId]) out[s.captainId].lines.push({ player: p, price: s.price, placed: s.via === "placed" });
   }
-  for (const [pid, h] of Object.entries(view.high)) {
-    const t = out[h.captainId];
-    const p = byId.get(pid);
-    if (!t || !p) continue;
-    t.lines.push({ player: p, price: h.amount, state: "leading" });
-  }
-  for (const t of Object.values(out)) {
-    t.committed = t.lines.reduce((a, l) => a + l.price, 0);
-    t.free = view.settings.credits - t.committed;
-    t.count = t.lines.length;
-    t.lines.sort((a, b) => b.price - a.price || a.player.name.localeCompare(b.player.name));
-  }
+  for (const t of Object.values(out)) t.lines.sort((a, b) => b.price - a.price || a.player.name.localeCompare(b.player.name));
   return out;
 }
 
-/** Bidding counts as open until the server closes it; a few hundred ms of lag is covered by "Closing…". */
-export function clockState(view: DraftView, now: number) {
-  if (view.phase === "bidding" && view.endsAt !== null) {
-    const left = view.endsAt - now;
-    return { open: left > 0, left };
-  }
-  return { open: false, left: 0 };
+export type Stage =
+  | { kind: "lobby" }
+  | { kind: "done" }
+  | { kind: "paused"; lot: Lot | null }
+  | { kind: "ready"; lot: Lot; left: number }
+  | { kind: "bidding"; lot: Lot; left: number }
+  | { kind: "closing"; lot: Lot }
+  | { kind: "waiting"; unsold: number }; // every player has been up
+
+/** What's happening right now, by the server's clock. */
+export function stageOf(view: DraftView, now: number): Stage {
+  if (view.phase === "lobby") return { kind: "lobby" };
+  if (view.phase === "done") return { kind: "done" };
+  if (view.paused) return { kind: "paused", lot: view.lot };
+  const lot = view.lot;
+  if (!lot) return { kind: "waiting", unsold: view.unsold.length };
+  if (now < lot.opensAt) return { kind: "ready", lot, left: lot.opensAt - now };
+  if (now < lot.endsAt) return { kind: "bidding", lot, left: lot.endsAt - now };
+  return { kind: "closing", lot };
 }
 
-/* ------------------------------------------------------------- clock */
+const secs = (ms: number) => Math.max(0, Math.ceil(ms / 1000));
 
-export function Clock({ view, now, size = "xl" }: { view: DraftView; now: number; size?: "xl" | "md" }) {
-  const { open, left } = clockState(view, now);
-  const big = size === "xl" ? "text-7xl sm:text-8xl" : "text-4xl sm:text-5xl";
-  const caption = size === "xl" ? "text-base" : "text-sm";
+/* ------------------------------------------------------------- stage */
 
-  if (view.phase === "bidding") {
-    const urgent = open && left <= 10_000;
-    return (
-      <div className="text-right leading-none" role="timer" aria-live="off">
-        <div
-          className={`wide font-extrabold tabular-nums tracking-tight ${big} ${urgent ? "text-alarm final-seconds" : "text-ink"}`}
-        >
-          {now === 0 ? "–:––" : open ? fmtClock(left) : "0:00"}
-        </div>
-        <div className={`mt-1.5 text-muted ${caption}`}>
-          {open ? `left in round ${view.round}` : "Closing the round…"}
-        </div>
+/**
+ * The player who's up, the clock and the top bid. The centre of every screen.
+ * `children` sits under it (the captain's bid buttons).
+ */
+export function StageCard({
+  view,
+  now,
+  size = "tv",
+  meId,
+  children,
+}: {
+  view: DraftView;
+  now: number;
+  size?: "tv" | "phone";
+  meId?: string | null;
+  children?: ReactNode;
+}) {
+  const st = stageOf(view, now);
+  const caps = new Map(view.captains.map((c) => [c.id, c]));
+  const players = new Map(view.players.map((p) => [p.id, p]));
+  const tv = size === "tv";
+  const pad = tv ? "p-6 sm:p-8" : "p-4";
+
+  const shell = (body: ReactNode, accent?: string) => (
+    <section
+      aria-label="Up for bidding"
+      className="rounded-lg bg-card border-2 border-line overflow-hidden"
+      style={accent ? { borderColor: accent } : undefined}
+    >
+      {body}
+      {children}
+    </section>
+  );
+
+  if (st.kind === "lobby")
+    return shell(
+      <div className={pad}>
+        <p className={`semi-cond font-bold ${tv ? "text-3xl" : "text-2xl"}`}>Waiting for the admin to start the auction</p>
+        <p className="mt-2 text-muted max-w-[60ch]">
+          Players come up one at a time, in random order. Each one has a {view.settings.bidSeconds}-second clock, and every
+          bid resets it. When the clock runs out, the top bidder gets the player.
+        </p>
+      </div>,
+    );
+
+  if (st.kind === "done")
+    return shell(
+      <div className={pad}>
+        <p className={`cond font-extrabold leading-none ${tv ? "text-6xl" : "text-4xl"}`}>Teams are final</p>
+        <p className="mt-2 text-muted">Every player has a team.</p>
+      </div>,
+    );
+
+  if (st.kind === "waiting")
+    return shell(
+      <div className={pad}>
+        <LastResult view={view} caps={caps} players={players} meId={meId} />
+        <p className={`cond font-extrabold leading-none mt-3 ${tv ? "text-5xl" : "text-3xl"}`}>
+          {st.unsold ? "Every player has been up" : "Every player has a team"}
+        </p>
+        <p className="mt-2 text-muted">
+          {st.unsold
+            ? `${st.unsold} ${st.unsold === 1 ? "player" : "players"} got no bids. The admin will put them up again or place them.`
+            : "Waiting for the admin to lock the teams."}
+        </p>
+      </div>,
+    );
+
+  const lot = st.lot;
+  const player = lot ? players.get(lot.playerId) : undefined;
+  const top = lot?.top ?? null;
+  const leader = top ? caps.get(top.captainId) : undefined;
+  const accent = leader?.color;
+
+  let status: ReactNode;
+  let clock: ReactNode = null;
+  let frac = 0;
+  if (st.kind === "paused") status = <span className="text-alarm font-semibold">Paused by the admin</span>;
+  else if (st.kind === "ready") {
+    status = "Next up";
+    frac = 1;
+    clock = (
+      <div className="text-right leading-none shrink-0">
+        <div className={`wide font-extrabold tabular-nums text-muted ${tv ? "text-6xl" : "text-5xl"}`}>{secs(st.left)}</div>
+        <div className="mt-1 text-sm text-muted">bidding opens</div>
       </div>
     );
-  }
+  } else if (st.kind === "bidding") {
+    status = "Up now";
+    frac = Math.min(1, st.left / (view.settings.bidSeconds * 1000));
+    const urgent = st.left <= 5000;
+    clock = (
+      <div className="text-right leading-none shrink-0" role="timer" aria-live="off">
+        <div
+          className={`wide font-extrabold tabular-nums ${tv ? "text-7xl sm:text-9xl" : "text-6xl"} ${urgent ? "text-alarm final-seconds" : ""}`}
+        >
+          {secs(st.left)}
+        </div>
+        <div className="mt-1 text-sm text-muted">seconds left</div>
+      </div>
+    );
+  } else status = "Time’s up";
 
-  const label =
-    view.phase === "lobby"
-      ? "Bidding hasn’t started"
-      : view.phase === "review"
-        ? `Round ${view.round} closed`
-        : "Teams are final";
+  const done = Object.keys(view.sold).length + view.unsold.length;
+  const progress = `${Math.min(done + 1, view.players.length)} of ${view.players.length}`;
+
+  return shell(
+    <>
+      <div className={tv ? "px-6 sm:px-8 pt-5 sm:pt-6" : "px-4 pt-4"}>
+        {st.kind === "ready" && (
+          <div className="mb-3">
+            <LastResult view={view} caps={caps} players={players} meId={meId} />
+          </div>
+        )}
+        <div className="flex justify-between text-sm sm:text-base text-muted">
+          <span>{status}</span>
+          <span className="tabular-nums">Player {progress}</span>
+        </div>
+        <div className="flex items-end gap-4 mt-1">
+          <div className="min-w-0 flex-1">
+            <h2 className={`cond font-extrabold leading-[0.9] break-words ${tv ? "text-6xl sm:text-8xl" : "text-5xl"}`}>
+              {player?.name ?? "…"}
+            </h2>
+            {player?.note && <p className={`text-muted mt-1.5 ${tv ? "text-xl" : "text-base"}`}>{player.note}</p>}
+          </div>
+          {clock}
+        </div>
+      </div>
+
+      <div className={`h-2.5 mt-4 ${tv ? "mx-6 sm:mx-8" : "mx-4"} rounded-full bg-paper overflow-hidden`} aria-hidden>
+        <div
+          className="h-full rounded-full"
+          style={{ width: `${frac * 100}%`, background: st.kind === "ready" ? "#d0d9d1" : (accent ?? "#0f2a1b") }}
+        />
+      </div>
+
+      <div className={`flex items-center gap-3 ${tv ? "px-6 sm:px-8 py-5" : "px-4 py-3.5"}`}>
+        {top && leader ? (
+          <>
+            <span className={`cond font-extrabold tabular-nums leading-none ${tv ? "text-6xl" : "text-4xl"}`}>{top.amount}</span>
+            <span
+              className={`rounded px-2 py-1 font-bold ${tv ? "text-2xl" : "text-lg"}`}
+              style={{ background: leader.color, color: textOn(leader.color) }}
+            >
+              {leader.id === meId ? "You" : leader.name}
+            </span>
+            <span className="text-muted ml-auto text-sm">
+              {lot!.bids} {lot!.bids === 1 ? "bid" : "bids"}
+            </span>
+          </>
+        ) : (
+          <span className={`text-muted ${tv ? "text-2xl" : "text-lg"}`}>No bids yet. Opening bid {view.settings.minBid}.</span>
+        )}
+      </div>
+    </>,
+    accent,
+  );
+}
+
+function LastResult({
+  view,
+  caps,
+  players,
+  meId,
+}: {
+  view: DraftView;
+  caps: Map<string, PublicCaptain>;
+  players: Map<string, Player>;
+  meId?: string | null;
+}) {
+  const last = view.last;
+  if (!last) return null;
+  const p = players.get(last.playerId);
+  if (!p) return null;
+  const c = last.captainId ? caps.get(last.captainId) : undefined;
+  if (!c)
+    return <p className="rounded-md bg-paper px-3 py-2 font-semibold">No bids on {p.name}. They’ll come back at the end.</p>;
   return (
-    <div className="text-right">
-      <div className={`semi-cond font-bold ${size === "xl" ? "text-3xl" : "text-xl"}`}>{label}</div>
-    </div>
+    <p className="rounded-md px-3 py-2 font-semibold" style={{ background: c.color, color: textOn(c.color) }}>
+      {c.id === meId ? `You got ${p.name} for ${last.price}` : `${p.name} goes to ${c.name} for ${last.price}`}
+    </p>
   );
 }
 
@@ -113,12 +256,12 @@ export function Teams({
 }: {
   view: DraftView;
   highlightId?: string | null;
-  onRemove?: (playerId: string) => void;
+  onRemove?: (playerId: string, name: string) => void;
 }) {
   const stats = teamStats(view);
   const target = rosterLabel(view);
   return (
-    <section aria-label="Teams" className="grid gap-3 [grid-template-columns:repeat(auto-fit,minmax(210px,1fr))]">
+    <section aria-label="Teams" className="grid gap-3 [grid-template-columns:repeat(auto-fit,minmax(200px,1fr))]">
       {view.captains.map((c) => {
         const t = stats[c.id];
         const mine = c.id === highlightId;
@@ -144,16 +287,15 @@ export function Teams({
               {t.lines.length === 0 && <li className="px-3 py-2 text-sm text-muted">No players yet</li>}
               {t.lines.map((l) => (
                 <li key={l.player.id} className="px-3 py-1.5 flex items-baseline gap-2 text-sm">
-                  <span className={`truncate flex-1 ${l.state === "leading" ? "text-muted" : "font-medium"}`}>
+                  <span className="truncate flex-1 font-medium">
                     {l.player.name}
-                    {l.state === "leading" && <span className="ml-1.5 text-xs">leading</span>}
-                    {l.state === "placed" && <span className="ml-1.5 text-xs text-muted">placed</span>}
+                    {l.placed && <span className="ml-1.5 text-xs text-muted font-normal">placed</span>}
                   </span>
-                  <span className="tabular-nums font-semibold">{l.state === "placed" ? "–" : l.price}</span>
-                  {onRemove && l.state !== "leading" && (
+                  <span className="tabular-nums font-semibold">{l.placed ? "–" : l.price}</span>
+                  {onRemove && (
                     <button
                       type="button"
-                      onClick={() => onRemove(l.player.id)}
+                      onClick={() => onRemove(l.player.id, l.player.name)}
                       className="text-muted hover:text-alarm px-1 -mr-1 rounded"
                       aria-label={`Take ${l.player.name} off ${c.name}'s team`}
                       title="Take off this team"
@@ -171,143 +313,49 @@ export function Teams({
   );
 }
 
-/* ------------------------------------------------------------ players */
+/* -------------------------------------------------------------- pool */
 
-export type Filter = "all" | "nobids" | "mine" | "outbid";
-
-export function PlayerGrid({
-  view,
-  meId,
-  renderAction,
-  flashId,
-  outbid,
-}: {
-  view: DraftView;
-  meId?: string | null;
-  renderAction?: (p: Player) => ReactNode;
-  flashId?: string | null;
-  outbid?: Set<string>; // players this captain bid on but no longer leads
-}) {
-  const [q, setQ] = useState("");
-  const [filter, setFilter] = useState<Filter>("all");
-  const caps = useMemo(() => new Map(view.captains.map((c) => [c.id, c])), [view.captains]);
-
-  const list = view.players.filter((p) => {
-    if (q && !`${p.name} ${p.note ?? ""}`.toLowerCase().includes(q.trim().toLowerCase())) return false;
-    const owner = view.sold[p.id]?.captainId ?? view.high[p.id]?.captainId;
-    if (filter === "nobids") return !owner;
-    if (filter === "mine") return meId ? owner === meId : !!view.sold[p.id];
-    if (filter === "outbid") return !!outbid?.has(p.id);
-    return true;
-  });
-
-  const filters: { id: Filter; label: string }[] = [
-    { id: "all", label: "All" },
-    { id: "nobids", label: "No bids yet" },
-    { id: "mine", label: meId ? "Yours" : "Sold" },
-    ...(outbid ? [{ id: "outbid" as const, label: outbid.size ? `Outbid (${outbid.size})` : "Outbid" }] : []),
-  ];
-
+export function Pool({ view }: { view: DraftView }) {
+  if (view.phase === "done") return null;
+  const pool = poolOf(view);
+  const unsold = view.unsold.map((id) => view.players.find((p) => p.id === id)).filter((p): p is Player => !!p);
   return (
-    <section aria-label="Players">
-      <div className="flex flex-wrap gap-2 items-center mb-3">
-        <input
-          type="search"
-          value={q}
-          onChange={(e) => setQ(e.target.value)}
-          placeholder="Find a player"
-          aria-label="Find a player"
-          className="flex-1 min-w-40 h-10 rounded-md border border-line bg-card px-3"
-        />
-        <div className="flex rounded-md border border-line bg-card p-0.5" role="group" aria-label="Show">
-          {filters.map((f) => (
-            <button
-              key={f.id}
-              type="button"
-              onClick={() => setFilter(f.id)}
-              aria-pressed={filter === f.id}
-              className={`h-9 px-3 rounded text-sm font-medium ${
-                filter === f.id ? "bg-ink text-white" : "text-muted hover:text-ink"
-              }`}
-            >
-              {f.label}
-            </button>
-          ))}
-        </div>
+    <section aria-label="Players still to come" className="space-y-5">
+      <div>
+        <h2 className="semi-cond text-lg font-bold mb-2">Still to come ({pool.length})</h2>
+        {pool.length === 0 ? (
+          <p className="text-sm text-muted">Nobody left in the pool.</p>
+        ) : (
+          <ul className="flex flex-wrap gap-1.5">
+            {pool.map((p) => (
+              <li key={p.id} className="rounded bg-card border border-line px-2 py-1 text-sm">
+                {p.name}
+                {p.note && <span className="text-muted">, {p.note}</span>}
+              </li>
+            ))}
+          </ul>
+        )}
       </div>
-
-      {list.length === 0 && <p className="text-muted py-6">No players match.</p>}
-
-      <ul className="grid gap-2.5 [grid-template-columns:repeat(auto-fill,minmax(250px,1fr))]">
-        {list.map((p) => {
-          const sale = view.sold[p.id];
-          const top = view.high[p.id];
-          const owner = sale ? caps.get(sale.captainId) : top ? caps.get(top.captainId) : undefined;
-          const color = owner?.color ?? "#d0d9d1";
-          const mine = !!meId && owner?.id === meId;
-          return (
-            <li
-              key={p.id}
-              className={`rounded-md bg-card border border-line flex flex-col ${flashId === p.id ? "landed" : ""}`}
-              style={{
-                borderLeft: `6px solid ${color}`,
-                background: sale ? tint(color, 14) : mine ? tint(color, 7) : undefined,
-                ["--landed" as string]: color,
-              }}
-            >
-              <div className="px-3 pt-2.5 pb-2 flex gap-3 items-start">
-                <div className="min-w-0 flex-1">
-                  <div className="cond text-[1.35rem] font-extrabold leading-tight truncate">{p.name}</div>
-                  {p.note && <div className="text-sm text-muted truncate">{p.note}</div>}
-                  {outbid?.has(p.id) && <div className="text-sm font-semibold text-alarm">You were outbid</div>}
-                </div>
-                <div className="text-right shrink-0">
-                  {sale ? (
-                    <>
-                      <div className="cond text-[1.35rem] font-extrabold tabular-nums leading-tight">
-                        {sale.via === "bid" ? sale.price : "–"}
-                      </div>
-                      <Chip captain={owner} you={mine} />
-                    </>
-                  ) : top ? (
-                    <>
-                      <div className="cond text-[1.35rem] font-extrabold tabular-nums leading-tight">{top.amount}</div>
-                      <Chip captain={owner} you={mine} />
-                    </>
-                  ) : (
-                    <div className="text-sm text-muted pt-1">No bids</div>
-                  )}
-                </div>
-              </div>
-              {sale && (
-                <div className="px-3 pb-2.5 text-sm text-muted">
-                  {sale.via === "bid" ? `Won in round ${sale.round}` : "Placed by the admin"}
-                </div>
-              )}
-              {!sale && renderAction?.(p)}
-            </li>
-          );
-        })}
-      </ul>
+      {unsold.length > 0 && (
+        <div>
+          <h2 className="semi-cond text-lg font-bold mb-1">No bids yet ({unsold.length})</h2>
+          <p className="text-sm text-muted mb-2">They come back after everyone else has been up.</p>
+          <ul className="flex flex-wrap gap-1.5">
+            {unsold.map((p) => (
+              <li key={p.id} className="rounded border border-dashed border-muted px-2 py-1 text-sm">
+                {p.name}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
     </section>
-  );
-}
-
-function Chip({ captain, you }: { captain?: PublicCaptain; you?: boolean }) {
-  if (!captain) return null;
-  return (
-    <span
-      className="inline-block mt-1 max-w-32 truncate rounded px-1.5 py-0.5 text-xs font-semibold align-top"
-      style={{ background: captain.color, color: textOn(captain.color) }}
-    >
-      {you ? "You" : captain.name}
-    </span>
   );
 }
 
 /* ----------------------------------------------------------- activity */
 
-export function Activity({ view, limit = 30 }: { view: DraftView; limit?: number }) {
+export function Activity({ view, limit = 25 }: { view: DraftView; limit?: number }) {
   const caps = new Map(view.captains.map((c) => [c.id, c]));
   const players = new Map(view.players.map((p) => [p.id, p]));
   const items = [...view.log].reverse().slice(0, limit);
@@ -317,25 +365,27 @@ export function Activity({ view, limit = 30 }: { view: DraftView; limit?: number
       <ol className="space-y-1.5 text-sm">
         {items.map((e, i) => {
           const time = new Date(e.t).toLocaleTimeString([], { hour: "numeric", minute: "2-digit", second: "2-digit" });
-          if (e.kind === "bid") {
-            const c = caps.get(e.captainId ?? "");
-            const p = players.get(e.playerId ?? "");
-            return (
-              <li key={`${e.t}-${i}`} className="flex gap-2 items-baseline">
-                <span className="size-2.5 rounded-full shrink-0 translate-y-[1px]" style={{ background: c?.color }} aria-hidden />
-                <span className="flex-1">
-                  <b className="font-semibold">{c?.name}</b> bid <b className="font-semibold tabular-nums">{e.amount}</b> on{" "}
-                  {p?.name}
-                </span>
-                <time className="text-muted tabular-nums text-xs">{time}</time>
-              </li>
+          const c = caps.get(e.captainId ?? "");
+          let body: ReactNode = e.text;
+          if (e.kind === "bid")
+            body = (
+              <>
+                <b className="font-semibold">{c?.name}</b> bid <b className="font-semibold tabular-nums">{e.amount}</b> on{" "}
+                {players.get(e.playerId ?? "")?.name}
+              </>
             );
-          }
           return (
-            <li key={`${e.t}-${i}`} className="flex gap-2 items-baseline text-muted">
-              <span className="size-2.5 shrink-0" aria-hidden />
-              <span className="flex-1">{e.text}</span>
-              <time className="tabular-nums text-xs">{time}</time>
+            <li
+              key={`${e.t}-${i}`}
+              className={`flex gap-2 items-baseline ${e.kind === "info" ? "text-muted" : ""} ${e.kind === "sold" ? "font-semibold" : ""}`}
+            >
+              <span
+                className="size-2.5 rounded-full shrink-0 translate-y-[1px]"
+                style={{ background: c?.color ?? "transparent" }}
+                aria-hidden
+              />
+              <span className="flex-1">{body}</span>
+              <time className="text-muted tabular-nums text-xs font-normal">{time}</time>
             </li>
           );
         })}
@@ -361,4 +411,9 @@ export function LoadState({ error }: { error: string | null }) {
       )}
     </main>
   );
+}
+
+export function ConnectionBanner({ error }: { error: string | null }) {
+  if (!error) return null;
+  return <p className="bg-alarm text-white text-sm text-center py-1">{error}</p>;
 }

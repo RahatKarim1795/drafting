@@ -4,6 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { DraftView } from "@/lib/types";
 
 type Auth = { adminKey?: string; token?: string };
+type Same = { same: true; ver: number; serverNow: number };
 
 export function useDraft(id: string, auth: Auth = {}) {
   const [view, setView] = useState<DraftView | null>(null);
@@ -11,6 +12,7 @@ export function useDraft(id: string, auth: Auth = {}) {
   const [offset, setOffset] = useState(0); // server clock minus this device's clock
   const seq = useRef(0);
   const applied = useRef(0);
+  const ver = useRef(-1);
 
   const headers = useMemo(() => {
     const h: Record<string, string> = { "Content-Type": "application/json" };
@@ -19,19 +21,24 @@ export function useDraft(id: string, auth: Auth = {}) {
     return h;
   }, [auth.adminKey, auth.token]);
 
-  const apply = useCallback((n: number, data: DraftView, t0: number, t1: number) => {
+  const apply = useCallback((n: number, data: DraftView | Same, t0: number, t1: number) => {
     if (n < applied.current) return; // an older response arrived late
     applied.current = n;
     setOffset(data.serverNow - (t0 + t1) / 2);
-    setView(data);
     setError(null);
+    if ("same" in data) return;
+    ver.current = data.ver;
+    setView(data);
   }, []);
 
   const refresh = useCallback(async () => {
     const n = ++seq.current;
     const t0 = Date.now();
     try {
-      const res = await fetch(`/api/drafts/${id}`, { headers, cache: "no-store" });
+      const res = await fetch(`/api/drafts/${id}`, {
+        headers: { ...headers, "x-draft-ver": String(ver.current) },
+        cache: "no-store",
+      });
       const t1 = Date.now();
       const data = await res.json();
       if (!res.ok) {
@@ -89,8 +96,8 @@ export function useDraft(id: string, auth: Auth = {}) {
   return { view, error, post, refresh, offset };
 }
 
-/** Current server time, ticking a few times a second. */
-export function useServerNow(offset: number, intervalMs = 250) {
+/** Current server time, ticking several times a second. */
+export function useServerNow(offset: number, intervalMs = 100) {
   const [now, setNow] = useState(0);
   useEffect(() => {
     const tick = () => setNow(Date.now() + offset);
@@ -99,4 +106,31 @@ export function useServerNow(offset: number, intervalMs = 250) {
     return () => clearInterval(t);
   }, [offset, intervalMs]);
   return now;
+}
+
+/** Keeps a phone's screen awake while `on` (where the browser supports it). */
+export function useWakeLock(on: boolean) {
+  useEffect(() => {
+    if (!on || typeof navigator === "undefined" || !("wakeLock" in navigator)) return;
+    let lock: WakeLockSentinel | null = null;
+    let cancelled = false;
+    const request = async () => {
+      try {
+        lock = await navigator.wakeLock.request("screen");
+        if (cancelled) lock.release();
+      } catch {
+        /* not allowed right now (e.g. tab hidden): fine */
+      }
+    };
+    request();
+    const onVisible = () => {
+      if (document.visibilityState === "visible") request();
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      cancelled = true;
+      document.removeEventListener("visibilitychange", onVisible);
+      lock?.release().catch(() => {});
+    };
+  }, [on]);
 }
